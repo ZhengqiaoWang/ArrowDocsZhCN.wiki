@@ -70,15 +70,15 @@ Arrow中的`arrow::DataType`,`arrow::Scalar`和`arrow::Array`对每种Arrow支�
 - [arrow::VisitScalarInline()](https://arrow.apache.org/docs/cpp/api/utilities.html#_CPPv4I0EN5arrow17VisitScalarInlineE6StatusRK6ScalarP7VISITOR)
 - [arrow::VisitArrayInline()](https://arrow.apache.org/docs/cpp/api/utilities.html#_CPPv4I0EN5arrow16VisitArrayInlineE6StatusRK5ArrayP7VISITOR)
 
-#### 生成随即数据
+#### 生成随机数据
 
 > 可见[Generate Random Data for a Given Schema](https://arrow.apache.org/cookbook/cpp/create.html#generate-random-data-example)。
 
-可跳转至下文查看 TODO: 翻译完成后链接放上去
+本文见[对已知表结构生成随机数据](#对已知表结构生成随机数据)
 
 #### 生成跨Arrow类型的计算
 
-> 代码见 TODO: 放代码链接
+> 代码在 [此处跳转](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/tree/master/cpp/code_book/demo_sum)
 
 Array visitors在写处理多种array类型的函数时很有效。但是，为每个类型实现visitor是冗余的。好消息是，Arrow提供类型traits，这允许你使用模板函数来处理不同类型的子集。下面的这个例子将会利用`arrow::enable_if_number`来证明在一个表中使用一个能对`int`和`float`类型数组的visitor即可实现求和。
 
@@ -163,6 +163,8 @@ Total is 21
 
 ### 从STL创建Arrays
 
+> 代码在 [此处跳转](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/tree/master/cpp/code_book/arrays)
+
 `arrow::ArrayBuilder`可以方便地使用已有的C++数据构建Arrow arrays对象：
 
 ```c++
@@ -204,6 +206,8 @@ cout << arr->ToString() << std::endl;
 > `ARROW_ASSIGN_OR_RAISE`具有一定的局限性，比如操作非原子性等，可见其注释。其原理是使用std::move过去，所以注意原来的容器会失效。
 
 ### 对已知表结构生成随机数据
+
+> 代码在 [此处跳转](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/tree/master/cpp/code_book/random_data_schema)
 
 使用`type visitor`为已知表结构生成随即数据是一种很不错的办法。下面的示例只实现了`double arrays`和`list arrays`的接口，可以拓展成其他各类接口。
 
