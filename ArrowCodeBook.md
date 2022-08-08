@@ -358,4 +358,21 @@ arrow::Status func()
 >
 > 有意思的事情是，最后一个3没有被输出，所以说明是左闭右开的。
 
+## 读写数据集
+
+本节包含一些读写数据集的案例，这些数据集从一个或多个表数据中提取出。
+
+
+
+### 读取分割后的数据集
+
+> TODO: 本节因为对parquet不熟悉，故暂不做翻译和复现。
+
+## Arrow Flight
+
+Arrow Flight是一个针对tabular数据集优化的RPC库。
+
+> [原文](https://arrow.apache.org/cookbook/cpp/flight.html)
+
+TODO: 文中示例是使用parquet作展示，因为我并不需要使用parquet，或许可以使用CSV或者JSON还是二进制文件？不过因为我源码编译Arrow Flight失败，因此或许我只能通过包管理器的方式安装？
 
