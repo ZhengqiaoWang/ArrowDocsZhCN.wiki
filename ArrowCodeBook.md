@@ -362,9 +362,214 @@ arrow::Status func()
 
 本节包含一些读写数据集的案例，这些数据集从一个或多个表数据中提取出。
 
+### 构造数据集
 
+`Parquet`是一个用于复杂数据的空间效率高的列式存储格式。Parquet C++的实现是Apache Arrow项目中的一部分，因此与Arrow结合紧密。
 
-### 读取分割后的数据集
+案例混合了`docs/cpp/parquet`和`cpp/examples/parquet/parquet_stream_api`，删除了我觉得可能干扰对代码理解中的部分，使得代码我认为可读性更高一些，更便于理解。
+
+#### 使用流读写数据
+
+> 源码参考`cpp/examples/parquet/parquet_stream_api/stream_reader_writer.cc`
+>
+> 代码在 [此处跳转](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/tree/master/cpp/code_book/random_data_schema) TODO 修改
+
+##### 写文件
+
+首先我们需要先确定好输出的文件名以及相关的配置信息，并构建一个`schema`：
+
+```c++
+{
+    std::shared_ptr<arrow::io::FileOutputStream> outfile;
+    PARQUET_ASSIGN_OR_THROW(
+        outfile,
+        arrow::io::FileOutputStream::Open("test.parquet"));
+    parquet::WriterProperties::Builder builder; // 这里使用了默认配置
+
+    std::shared_ptr<parquet::schema::GroupNode> schema; // 注意此处是parquet的schema
+}
+```
+
+设定`schema`结构
+
+```c++
+/**
+ * @brief 构造Schema结构
+ *
+ * @param schema
+ */
+void setSchema(std::shared_ptr<parquet::schema::GroupNode> &schema)
+{
+    // 函数中各个类型符合以下转换关系
+    // NodeVector
+    // |-- Node
+    // |-- Node
+    // |-- ...
+    // |-- Node
+    //
+    // GroupNode::Make(_,_,NodeVector) 即 将NodeVector转换为GroupNode
+    parquet::schema::NodeVector fields;
+
+    // Make函数(列名, 可选项, parquet存储的类型 ,使用时需转换成的类型, 存储参数)
+    fields.push_back(parquet::schema::PrimitiveNode::Make(
+        "string_field", parquet::Repetition::OPTIONAL, parquet::Type::BYTE_ARRAY,
+        parquet::ConvertedType::UTF8));
+
+    fields.push_back(parquet::schema::PrimitiveNode::Make(
+        "char_field", parquet::Repetition::REQUIRED, parquet::Type::FIXED_LEN_BYTE_ARRAY,
+        parquet::ConvertedType::NONE, 1));
+
+    fields.push_back(parquet::schema::PrimitiveNode::Make(
+        "char[4]_field", parquet::Repetition::REQUIRED, parquet::Type::FIXED_LEN_BYTE_ARRAY,
+        parquet::ConvertedType::NONE, 4));
+
+    fields.push_back(parquet::schema::PrimitiveNode::Make(
+        "int8_field", parquet::Repetition::REQUIRED, parquet::Type::INT32,
+        parquet::ConvertedType::INT_8));
+
+    fields.push_back(parquet::schema::PrimitiveNode::Make(
+        "uint16_field", parquet::Repetition::REQUIRED, parquet::Type::INT32,
+        parquet::ConvertedType::UINT_16));
+
+    fields.push_back(parquet::schema::PrimitiveNode::Make(
+        "int32_field", parquet::Repetition::REQUIRED, parquet::Type::INT32,
+        parquet::ConvertedType::INT_32));
+
+    fields.push_back(parquet::schema::PrimitiveNode::Make(
+        "uint64_field", parquet::Repetition::OPTIONAL, parquet::Type::INT64,
+        parquet::ConvertedType::UINT_64)); // 内部以INT64存储，使用时按照UINT64使用
+
+    fields.push_back(parquet::schema::PrimitiveNode::Make(
+        "double_field", parquet::Repetition::REQUIRED, parquet::Type::DOUBLE,
+        parquet::ConvertedType::NONE));
+
+    // User defined timestamp type.
+    fields.push_back(parquet::schema::PrimitiveNode::Make(
+        "timestamp_field", parquet::Repetition::REQUIRED, parquet::Type::INT64,
+        parquet::ConvertedType::TIMESTAMP_MICROS));
+
+    fields.push_back(parquet::schema::PrimitiveNode::Make(
+        "chrono_milliseconds_field", parquet::Repetition::REQUIRED, parquet::Type::INT64,
+        parquet::ConvertedType::TIMESTAMP_MILLIS));
+
+    schema = std::static_pointer_cast<parquet::schema::GroupNode>(parquet::schema::GroupNode::Make("schema", parquet::Repetition::REQUIRED, fields));
+}
+```
+
+在该`schema`中，我们创建了若干列，每一列都规定了列名和格式规则。接下来我们通过流向文件中写数据：
+
+```c++
+    parquet::StreamWriter os{
+        parquet::ParquetFileWriter::Open(outfile, schema, builder.build())};
+    writeData(os);
+```
+
+```c++
+void writeData(parquet::StreamWriter &os)
+{
+    char char4_array[] = "XYZ";
+    int row_max = 10;
+    for (int i = 0; i < row_max; ++i)
+    {
+        os << std::string("string_field:") + std::to_string('a' + i % 26);
+        os << static_cast<char>('a' + i % 26);
+        os << char4_array;
+        os << static_cast<int8_t>(i % 256);
+        os << static_cast<uint16_t>(10 * i);
+        os << static_cast<int32_t>(-100 * i);
+        os << static_cast<uint64_t>(100 * i);
+        os << 1.1 * i;
+        os << std::chrono::microseconds{(3 * i) * 1000000 + i}; // timestamp
+        os << std::chrono::milliseconds{(3 * i) * 1000ull + i};
+        os << parquet::EndRow;
+
+        if (i == row_max / 2)
+        {
+            os << parquet::EndRowGroup;
+        }
+    }
+    std::cout << "Parquet Stream Writing complete. rows: " << os.current_row() << std::endl;
+}
+```
+
+于是我们就生成了一个文件`test.parquet`。
+
+##### 读文件
+
+读文件的操作和写一致，同样需要打开文件，定义读取数据类型，然后逐行读取：
+
+```c++
+    std::shared_ptr<arrow::io::ReadableFile> infile;
+
+    PARQUET_ASSIGN_OR_THROW(infile, arrow::io::ReadableFile::Open("test.parquet"));
+    parquet::StreamReader os{parquet::ParquetFileReader::Open(infile)};
+
+    // 定义读取数据类型
+    parquet::StreamReader::optional<std::string> opt_string; // 注意该选项可选
+    char ch;
+    char char_array[4];
+    int8_t int8;
+    uint16_t uint16;
+    int32_t int32;
+    parquet::StreamReader::optional<uint64_t> opt_uint64;
+    double d;
+    std::chrono::microseconds ts_user;
+    std::chrono::milliseconds ts_ms;
+```
+
+读取数据：
+
+```c++
+    int i;
+    for (i = 0; !os.eof(); ++i)
+    {
+        os >> opt_string;
+        os >> ch;
+        os >> char_array;
+        os >> int8;
+        os >> uint16;
+        os >> int32;
+        os >> opt_uint64;
+        os >> d;
+        os >> ts_user;
+        os >> ts_ms;
+        os >> parquet::EndRow;
+
+        std::cout << *opt_string << " ";
+        std::cout << ch << " ";
+        std::cout << char_array << " ";
+        std::cout << int8 << " ";
+        std::cout << uint16 << " ";
+        std::cout << int32 << " ";
+        std::cout << *opt_uint64 << " ";
+        std::cout << d << " ";
+        std::cout << ts_user.count() << " ";
+        std::cout << ts_ms.count() << " ";
+        std::cout << std::endl;
+    }
+
+    std::cout << std::endl
+              << "Total rows:" << i << std::endl;
+```
+
+得到输出结果:
+
+```text
+string_field:97 a XYZ  0 0 0 0 0 0 
+string_field:98 b XYZ  10 -100 100 1.1 3000001 3001 
+string_field:99 c XYZ  20 -200 200 2.2 6000002 6002 
+string_field:100 d XYZ  30 -300 300 3.3 9000003 9003 
+string_field:101 e XYZ  40 -400 400 4.4 12000004 12004 
+string_field:102 f XYZ  50 -500 500 5.5 15000005 15005 
+string_field:103 g XYZ  60 -600 600 6.6 18000006 18006 
+string_field:104 h XYZ  70 -700 700 7.7 21000007 21007 
+string_field:105 i XYZ 80 -800 800 8.8 24000008 24008 
+string_field:106 j XYZ   90 -900 900 9.9 27000009 27009 
+```
+
+### 读取分区后的数据集
+
+因为手册中只写了如何读分区后的数据，并没有标明是如何生成的，因此需要研究一下如何构造分区数据。
 
 > TODO: 本节因为对parquet不熟悉，故暂不做翻译和复现。
 
@@ -375,4 +580,3 @@ Arrow Flight是一个针对tabular数据集优化的RPC库。
 > [原文](https://arrow.apache.org/cookbook/cpp/flight.html)
 
 TODO: 文中示例是使用parquet作展示，因为我并不需要使用parquet，或许可以使用CSV或者JSON还是二进制文件？不过因为我源码编译Arrow Flight失败，因此或许我只能通过包管理器的方式安装？
-
