@@ -34,7 +34,7 @@ rout << st << std::endl;
 
 output:
 
-```
+```text
 Invalid: length must be positive
 ```
 
@@ -54,7 +54,7 @@ rout << st << std::endl;
 
 output:
 
-```
+```text
 Invalid: length must be positive
 ```
 
@@ -372,7 +372,7 @@ arrow::Status func()
 
 > 源码参考`cpp/examples/parquet/parquet_stream_api/stream_reader_writer.cc`
 >
-> 代码在 [此处跳转](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/tree/master/cpp/code_book/random_data_schema) TODO 修改
+> 代码在 [此处跳转](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/blob/master/cpp/code_book/read_write_parquet/stream.cpp)
 
 ##### 写文件
 
@@ -567,16 +567,174 @@ string_field:105 i XYZ 80 -800 800 8.8 24000008 24008
 string_field:106 j XYZ   90 -900 900 9.9 27000009 27009 
 ```
 
+### 读写Arrow表数据
+
+> 我觉得：上述的例子是我们很艰难地构建了`Schema`，并向里面流式按行插入数据。但实际上与Apache Arrow配合后，完全可以使用`arrow::Table`来代替`Schema`，二者理论上有相似的结构，且应该处于一个相同的抽象水平。
+>
+> 代码在 [此处跳转](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/blob/master/cpp/code_book/read_write_parquet/arrow_table.cpp)
+
+#### 写Table数据
+
+在此，我们使用前面生成Table的办法，写一个Table声明和赋值函数：
+
+```c++
+std::shared_ptr<arrow::Table> generate_table()
+{
+    arrow::Int64Builder i64builder;
+    for (int i = 1; i <= 5; ++i)
+    {
+        PARQUET_THROW_NOT_OK(i64builder.Append(i));
+    }
+    std::shared_ptr<arrow::Array> i64array;
+    PARQUET_THROW_NOT_OK(i64builder.Finish(&i64array));
+
+    arrow::StringBuilder strbuilder;
+    PARQUET_THROW_NOT_OK(strbuilder.Append("一些"));
+    PARQUET_THROW_NOT_OK(strbuilder.Append("字符串"));
+    PARQUET_THROW_NOT_OK(strbuilder.Append("文本"));
+    PARQUET_THROW_NOT_OK(strbuilder.Append("在"));
+    PARQUET_THROW_NOT_OK(strbuilder.Append("这里~"));
+    std::shared_ptr<arrow::Array> strarray;
+    PARQUET_THROW_NOT_OK(strbuilder.Finish(&strarray));
+
+    std::shared_ptr<arrow::Schema> schema = arrow::schema(
+        {arrow::field("int", arrow::int64()), arrow::field("str", arrow::utf8())});
+
+    return arrow::Table::Make(schema, {i64array, strarray});
+}
+```
+
+然后我们在外部调用，生成`Parquet`文件：
+
+```c++
+void write_parquet_file(const arrow::Table &table)
+{
+    std::shared_ptr<arrow::io::FileOutputStream> outfile;
+
+    PARQUET_ASSIGN_OR_THROW(
+        outfile, arrow::io::FileOutputStream ::Open("test2.parquet", false));
+    // 该函数调用的最后一个参数是parquet文件中RowGroup的大小。
+    // 通常情况下，你会选择相当大的尺寸，但在本例中，我们使用一个小的值来拥有多个RowGroups。
+    PARQUET_THROW_NOT_OK(
+        parquet::arrow::WriteTable(table, arrow::default_memory_pool(), outfile, 3));
+}
+
+int main(int argc, char const *argv[])
+{
+    std::shared_ptr<arrow::Table> table = generate_table();
+    write_parquet_file(*table);
+    return 0;
+}
+```
+
+#### 读Table数据
+
+读的玩法就比较多了，可以整个文件都读下来，可以只读取其中部分（按行、按列、按行列），下面的例子就是一个很不错的说明：
+
+##### 读取整个文件
+
+一次性读取没什么好说的，Table数据从哪儿来就回那儿去。
+
+```c++
+// #2: 读取整个文件
+void read_whole_file()
+{
+    std::cout << std::endl
+              << "一次性读取 " << PARQUET_FILE_NAME << std::endl;
+    std::shared_ptr<arrow::io::ReadableFile> infile;
+    PARQUET_ASSIGN_OR_THROW(infile, arrow::io::ReadableFile::Open(PARQUET_FILE_NAME, arrow::default_memory_pool()));
+
+    std::unique_ptr<parquet::arrow::FileReader> reader;
+    PARQUET_THROW_NOT_OK(parquet::arrow::OpenFile(infile, arrow::default_memory_pool(), &reader));
+    std::shared_ptr<arrow::Table> table;
+    PARQUET_THROW_NOT_OK(reader->ReadTable(&table));
+    std::cout << "=== " << __func__ << " ===" << std::endl;
+    std::cout << table->ToString() << std::endl;
+    std::cout << "已加载 " << table->num_rows() << " 行，" << table->num_columns() << " 列." << std::endl;
+}
+```
+
+我们可以看到与写文件大差不大。
+
+##### 只读一个RowGroup
+
+起初我以为RowGroup是一个文件一个RowGroup，然后一个数据集被拆分成多个数据文件，看到这里我知道我错了，Arrow在数据文件内的这么一个RowGroup的概念有点类似于我们缓存IO时用的Buffer，你可以理解成为了避免频繁请求同时避免一次性大量IO等待而采取的先读个几千字节（实际上是按行的），这也就是写文件时定义好的RowGroup。
+
+在限定读RowGroup时，只需要一个很简单的`reader->RowGroup(0)`，即可表示要获取第一个RowGroup。当然，如果希望读多个RowGroup，可以使用`reader->ReadRowGroups({rowgroups_idxs}, &table)`，在代码中被注释了，可以手动打开。
+
+```c++
+// #3: 从文件里只读一个RowGroup
+void read_single_rowgroup()
+{
+    std::cout << std::endl
+              << "只读取 " << PARQUET_FILE_NAME << " 中的第一个RowGroup" << std::endl;
+    std::shared_ptr<arrow::io::ReadableFile> infile;
+    PARQUET_ASSIGN_OR_THROW(infile, arrow::io::ReadableFile::Open(PARQUET_FILE_NAME, arrow::default_memory_pool()));
+
+    std::unique_ptr<parquet::arrow::FileReader> reader;
+    PARQUET_THROW_NOT_OK(parquet::arrow::OpenFile(infile, arrow::default_memory_pool(), &reader));
+    std::shared_ptr<arrow::Table> table;
+    PARQUET_THROW_NOT_OK(reader->RowGroup(0)->ReadTable(&table));
+    // PARQUET_THROW_NOT_OK(reader->ReadRowGroups({0, 1}, &table));
+    std::cout << "=== " << __func__ << " ===" << std::endl;
+    std::cout << table->ToString() << std::endl;
+    std::cout << "已加载 " << table->num_rows() << " 行，" << table->num_columns() << " 列." << std::endl;
+}
+```
+
+##### 只读一列
+
+与上面一样，可以选择一列`reader->ReadColumn(0, &array)`读取，不过我没有找到怎么读取多列，可能需要再探索一下。
+
+```c++
+// #4: 只读一列
+void read_single_column()
+{
+    std::cout << std::endl
+              << "只读取 " << PARQUET_FILE_NAME << " 中的第一列" << std::endl;
+    std::shared_ptr<arrow::io::ReadableFile> infile;
+    PARQUET_ASSIGN_OR_THROW(infile, arrow::io::ReadableFile::Open(PARQUET_FILE_NAME, arrow::default_memory_pool()));
+
+    std::unique_ptr<parquet::arrow::FileReader> reader;
+    PARQUET_THROW_NOT_OK(parquet::arrow::OpenFile(infile, arrow::default_memory_pool(), &reader));
+    std::shared_ptr<arrow::ChunkedArray> array;
+    PARQUET_THROW_NOT_OK(reader->ReadColumn(0, &array));
+
+    std::cout << "=== " << __func__ << " ===" << std::endl;
+    std::cout << array->ToString() << std::endl;
+    std::cout << "已加载 " << array->length() << " 行." << std::endl;
+}
+```
+
+##### 只读取一个RowGroup的一列
+
+好了，范围更小了，不再作过多解释，上代码吧：
+
+```c++
+// #5: 只读第一个RowGroup的第一列
+void read_single_column_chunk()
+{
+    std::cout << std::endl
+              << "只读取 " << PARQUET_FILE_NAME << " 中的第一个RowGroup的第一列" << std::endl;
+    std::shared_ptr<arrow::io::ReadableFile> infile;
+    PARQUET_ASSIGN_OR_THROW(infile, arrow::io::ReadableFile::Open(PARQUET_FILE_NAME, arrow::default_memory_pool()));
+
+    std::unique_ptr<parquet::arrow::FileReader> reader;
+    PARQUET_THROW_NOT_OK(parquet::arrow::OpenFile(infile, arrow::default_memory_pool(), &reader));
+    std::shared_ptr<arrow::ChunkedArray> array;
+    PARQUET_THROW_NOT_OK(reader->RowGroup(0)->Column(0)->Read(&array));
+    std::cout << "=== " << __func__ << " ===" << std::endl;
+    std::cout << array->ToString() << std::endl;
+    std::cout << "已加载 " << array->length() << " 行." << std::endl;
+}
+```
+
 ### 读取分区后的数据集
 
-因为手册中只写了如何读分区后的数据，并没有标明是如何生成的，因此需要研究一下如何构造分区数据。
-
-> TODO: 本节因为对parquet不熟悉，故暂不做翻译和复现。
+> TODO: 本节可能需要Hadoop才能生成示例中的文件，故暂不复现。
 
 ## Arrow Flight
 
 Arrow Flight是一个针对tabular数据集优化的RPC库。
 
 > [原文](https://arrow.apache.org/cookbook/cpp/flight.html)
-
-TODO: 文中示例是使用parquet作展示，因为我并不需要使用parquet，或许可以使用CSV或者JSON还是二进制文件？不过因为我源码编译Arrow Flight失败，因此或许我只能通过包管理器的方式安装？
