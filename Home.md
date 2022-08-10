@@ -15,5 +15,5 @@ Wiki主要参考了Apache官方提供的两个文档：
 
 ### C++
 
-- [安装说明]([C++](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/wiki/安装说明#c))
+- [安装说明](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/wiki/安装说明#c)
 - [CodeBook](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/wiki/ArrowCodeBookCpp)
