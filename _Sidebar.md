@@ -9,4 +9,4 @@
 
 ## C++
 
-* [CodeBook](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/wiki/ArrowCodeBook)
+1. [CodeBook](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/wiki/ArrowCodeBookCpp)
