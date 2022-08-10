@@ -733,8 +733,553 @@ void read_single_column_chunk()
 
 > TODO: 本节可能需要Hadoop才能生成示例中的文件，故暂不复现。
 
+### 读写CSV文件
+
+TODO 非短期内重点，优先级2
+
+### 读写JSON文件
+
+TODO 非短期内重点，优先级2
+
 ## Arrow Flight
 
-Arrow Flight是一个针对tabular数据集优化的RPC库。
+Arrow Flight是一个针对tabular数据集优化的RPC框架，建立在gRPC和IPC格式之上。
+
+`Flight`是一个能从另一个服务下载或上传至另一个服务的框架，其是围绕Arrow记录块(? Arrow record batches)的流来组织的？
+
+> 上面那段没有明白：Flight is organized around streams of Arrow record batches, being either downloaded from or uploaded to another service.
+
+一组元数据方法提供了流的发现和内省，以及实现特定应用方法的能力。
+
+> 内省：一种在运行是对类型进行判断的能力
+
+方法和消息格式是由`Protobuf`定义的，使得与可能单独支持`gRPC`和`Arrow`但不支持`Flight`的客户端具有交互能力。然而，Flight的实现包括进一步优化了对`Protobuf`的使用方式，以避免使用Protobuf的开销（主要是避免了过多的内存拷贝）。
+
+更多的特性在此不做过多介绍，请参考下面链接中的原文阅读。
 
 > [原文](https://arrow.apache.org/cookbook/cpp/flight.html)
+> [Arrow Flight RPC](https://arrow.apache.org/docs/format/Flight.html)
+
+因为官方项目中的`Flight`的Demo只提供了一个Flight Service的启动，感觉并没有什么有价值的东西，所以这次咱们还是根据`CookBook`一文中实现一个简单的Parquet落地服务吧。
+
+### 一个简单的使用Flight的Parquet落地服务
+
+在这个示例里，我们会实现一个服务来提供表数据的`key-value`形式的存储，然后使用`Flight`去提供上传和请求支持，使用`Parquet`去保存数据。
+
+#### 服务端
+
+> 代码在 [此处跳转](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/blob/master/cpp/code_book/flight/service.cpp)
+
+首先，我们现实现这个服务，为了更简单地展示，我们不会用Datasets的API，而是直接使用Parquet的API。
+
+> 在目前9.0.0版本上，使用包管理器安装的9.0.0-1版本的arrow-flight在pkgconfig中文件名与动态库对不上，需要将pc文件中`-larrow-flight`改为`-larrow_flight`。
+
+我们首先声明一个继承自`arrow::flight::FlightServerBase`的类，构造函数入参为数据集要缓存的地址，然后声明一个`action`。
+
+> FlightServerBase具备一些基本的接口，包括
+>
+> - DoPut（上传数据）
+> - DoGet（获取数据）
+> - DoAction（执行用户自定义操作）
+> - ListActions（返回支持的操作）
+> - ListFlights（返回已有的数据集）
+> - .....
+> 我们在上面这些接口实现了部分功能（见括号），让请求看起来像是REST一样可读。
+
+这个`action`的动作是删除数据集文件，key为`drop_dataset`，描述是`Delete a dataset.`。
+
+```c++
+class ParquetStorageService : public arrow::flight::FlightServerBase
+{
+public:
+    const arrow::flight::ActionType kActionDropDataset{"drop_dataset", "Delete a dataset."};
+    explicit ParquetStorageService(std::shared_ptr<arrow::fs::FileSystem> root)
+        : root_(std::move(root))
+    {
+    }
+
+    arrow::Status ListFlights(
+        const arrow::flight::ServerCallContext &, const arrow::flight::Criteria *,
+        std::unique_ptr<arrow::flight::FlightListing> *listings) override;
+    arrow::Status GetFlightInfo(const arrow::flight::ServerCallContext &,
+                                const arrow::flight::FlightDescriptor &descriptor,
+                                std::unique_ptr<arrow::flight::FlightInfo> *info) override;
+    arrow::Status DoPut(const arrow::flight::ServerCallContext &,
+                        std::unique_ptr<arrow::flight::FlightMessageReader> reader,
+                        std::unique_ptr<arrow::flight::FlightMetadataWriter>) override;
+    arrow::Status DoGet(const arrow::flight::ServerCallContext &,
+                        const arrow::flight::Ticket &request,
+                        std::unique_ptr<arrow::flight::FlightDataStream> *stream) override;
+    arrow::Status ListActions(const arrow::flight::ServerCallContext &,
+                              std::vector<arrow::flight::ActionType> *actions) override;
+    arrow::Status DoAction(const arrow::flight::ServerCallContext &,
+                           const arrow::flight::Action &action,
+                           std::unique_ptr<arrow::flight::ResultStream> *result) override;
+};
+```
+
+接下来我们按照顺序来实现功能（顺序我随心了）。
+
+首先是ListFlights。
+
+我们使用`filesystem`中的`FileSelector`对指定目录扫描，然后获取其中的拓展名是`parquet`的文件，然后读取信息（文件名、schema)，并组织放到`FlightInfo`中。
+
+```c++
+    arrow::Status ListFlights(
+        const arrow::flight::ServerCallContext &, const arrow::flight::Criteria *,
+        std::unique_ptr<arrow::flight::FlightListing> *listings) override
+    {
+        arrow::fs::FileSelector selector;
+        selector.base_dir = "/";
+        ARROW_ASSIGN_OR_RAISE(auto listing, root_->GetFileInfo(selector));
+        std::vector<arrow::flight::FlightInfo> flights;
+        for (const auto &file_info : listing)
+        {
+            if (!file_info.IsFile() || file_info.extension() != "parquet")
+                continue;
+
+            ARROW_ASSIGN_OR_RAISE(auto info, MakeFlightInfo(file_info));
+            flights.push_back(std::move(info));
+        }
+
+        *listings = std::unique_ptr<arrow::flight::FlightListing>(
+            new arrow::flight::SimpleFlightListing(std::move(flights)));
+
+        return arrow::Status::OK();
+    }
+
+    arrow::Result<arrow::flight::FlightInfo> MakeFlightInfo(
+        const arrow::fs::FileInfo &file_info)
+    {
+        ARROW_ASSIGN_OR_RAISE(auto input, root_->OpenInputFile(file_info));
+        std::unique_ptr<parquet::arrow::FileReader> reader;
+        ARROW_RETURN_NOT_OK(parquet::arrow::OpenFile(std::move(input),
+                                                     arrow::default_memory_pool(), &reader));
+        std::shared_ptr<arrow::Schema> schema;
+        ARROW_RETURN_NOT_OK(reader->GetSchema(&schema));
+        auto descriptor = arrow::flight::FlightDescriptor::Path({file_info.base_name()});
+        arrow::flight::FlightEndpoint endpoint;
+        endpoint.ticket.ticket = file_info.base_name();
+        arrow::flight::Location location;
+        ARROW_ASSIGN_OR_RAISE(location,
+                              arrow::flight::Location::ForGrpcTcp("localhost", port()));
+        endpoint.locations.push_back(location);
+
+        int64_t total_records = reader->parquet_reader()->metadata()->num_rows();
+        int64_t total_bytes = file_info.size();
+
+        return arrow::flight::FlightInfo::Make(*schema, descriptor, {endpoint}, total_records,
+                                               total_bytes);
+    }
+```
+
+然后写GetFlightInfo，实现了获取指定数据集的信息：
+
+```c++
+    arrow::Status GetFlightInfo(const arrow::flight::ServerCallContext &,
+                                const arrow::flight::FlightDescriptor &descriptor,
+                                std::unique_ptr<arrow::flight::FlightInfo> *info) override
+    {
+        ARROW_ASSIGN_OR_RAISE(auto file_info, FileInfoFromDescriptor(descriptor));
+        ARROW_ASSIGN_OR_RAISE(auto flight_info, MakeFlightInfo(file_info));
+        *info = std::unique_ptr<arrow::flight::FlightInfo>(
+            new arrow::flight::FlightInfo(std::move(flight_info)));
+
+        return arrow::Status::OK();
+    }
+
+    arrow::Result<arrow::fs::FileInfo> FileInfoFromDescriptor(
+        const arrow::flight::FlightDescriptor &descriptor)
+    {
+        if (descriptor.type != arrow::flight::FlightDescriptor::PATH)
+        {
+            return arrow::Status::Invalid("Must provide PATH-type FlightDescriptor");
+        }
+        else if (descriptor.path.size() != 1)
+        {
+            return arrow::Status::Invalid(
+                "Must provide PATH-type FlightDescriptor with one path component");
+        }
+
+        return root_->GetFileInfo(descriptor.path[0]);
+    }
+```
+
+然后就是上传下载两件套。需要注意的是，`TableBatchReader`不能直接转成`RecordBatchStream`，因为其生命周期就在这个函数里，这也就说明，`RecordBatchStream`很可能是异步操作的。
+
+```c++
+    arrow::Status DoPut(const arrow::flight::ServerCallContext &,
+                        std::unique_ptr<arrow::flight::FlightMessageReader> reader,
+                        std::unique_ptr<arrow::flight::FlightMetadataWriter>) override
+    {
+        ARROW_ASSIGN_OR_RAISE(auto file_info, FileInfoFromDescriptor(reader->descriptor()));
+        ARROW_ASSIGN_OR_RAISE(auto sink, root_->OpenOutputStream(file_info.path()));
+        ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Table> table, reader->ToTable());
+        ARROW_RETURN_NOT_OK(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(),
+                                                       sink, /*chunk_size=*/65536));
+
+        return arrow::Status::OK();
+    }
+
+    arrow::Status DoGet(const arrow::flight::ServerCallContext &,
+                        const arrow::flight::Ticket &request,
+                        std::unique_ptr<arrow::flight::FlightDataStream> *stream) override
+    {
+        ARROW_ASSIGN_OR_RAISE(auto input, root_->OpenInputFile(request.ticket));
+        std::unique_ptr<parquet::arrow::FileReader> reader;
+        ARROW_RETURN_NOT_OK(parquet::arrow::OpenFile(std::move(input),
+                                                     arrow::default_memory_pool(), &reader));
+        std::shared_ptr<arrow::Table> table;
+        ARROW_RETURN_NOT_OK(reader->ReadTable(&table));
+
+        // Note that we can't directly pass TableBatchReader to
+        // RecordBatchStream because TableBatchReader keeps a non-owning
+        // reference to the underlying Table, which would then get freed
+        // when we exit this function
+
+        std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
+        arrow::TableBatchReader batch_reader(*table);
+
+        ARROW_ASSIGN_OR_RAISE(batches, batch_reader.ToRecordBatches());
+        ARROW_ASSIGN_OR_RAISE(auto owning_reader, arrow::RecordBatchReader::Make(
+                                                      std::move(batches), table->schema()));
+
+        *stream = std::unique_ptr<arrow::flight::FlightDataStream>(
+            new arrow::flight::RecordBatchStream(owning_reader));
+
+        return arrow::Status::OK();
+    }
+```
+
+接下来是对`actions`的显示和执行，注意，`DoAction`中对action进行了区分。
+
+```c++
+    arrow::Status ListActions(const arrow::flight::ServerCallContext &,
+                              std::vector<arrow::flight::ActionType> *actions) override
+    {
+        *actions = {kActionDropDataset};
+
+        return arrow::Status::OK();
+    }
+
+    arrow::Status DoAction(const arrow::flight::ServerCallContext &,
+                           const arrow::flight::Action &action,
+                           std::unique_ptr<arrow::flight::ResultStream> *result) override
+    {
+        if (action.type == kActionDropDataset.type)
+        {
+            *result = std::unique_ptr<arrow::flight::ResultStream>(
+                new arrow::flight::SimpleResultStream({}));
+
+            return DoActionDropDataset(action.body->ToString());
+        }
+
+        return arrow::Status::NotImplemented("Unknown action type: ", action.type);
+    }
+
+    arrow::Status DoActionDropDataset(const std::string &key)
+    {
+        return root_->DeleteFile(key);
+    }
+```
+
+在我们构建好服务类后，我们就可以尝试启动它：
+
+首先先清空创建一个数据集文件夹`flight_datasets`
+
+```c++
+    // 创建并清空存储的数据文件目录
+    auto fs = std::make_shared<arrow::fs::LocalFileSystem>();
+    ARROW_RETURN_NOT_OK(fs->CreateDir("./flight_datasets/"));
+    ARROW_RETURN_NOT_OK(fs->DeleteDirContents("./flight_datasets/"));
+    auto root = std::make_shared<arrow::fs::SubTreeFileSystem>("./flight_datasets/", fs);
+```
+
+然后设置flight并初始化
+
+```c++
+    // 设置flight监听IP端口
+    arrow::flight::Location server_location;
+    ARROW_ASSIGN_OR_RAISE(server_location,
+                          arrow::flight::Location::ForGrpcTcp("0.0.0.0", SERVER_PORT));
+
+    // 初始化
+    arrow::flight::FlightServerOptions options(server_location);
+    auto server = std::unique_ptr<arrow::flight::FlightServerBase>(
+        new ParquetStorageService(std::move(root)));
+    ARROW_RETURN_NOT_OK(server->Init(options));
+    cout << "Listening on port " << server->port() << std::endl;
+```
+
+启动服务，注意此时是阻塞的，所以我们要么创建新线程实现，要么使用另一个进程来实现客户端。
+
+```c++
+    // 启动服务（阻塞）
+    ARROW_RETURN_NOT_OK(server->Serve());
+
+    // 关闭服务
+    ARROW_RETURN_NOT_OK(server->Shutdown());
+```
+
+这样一个服务端就实现了，接下来要开始实现客户端。
+
+#### 客户端
+
+> 代码在 [此处跳转](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/blob/master/cpp/code_book/flight/uploader.cpp)
+
+客户端相对简单，主要包括了上传数据文件、查询数据文件、下载数据文件和删除数据文件的功能。与服务端的代码一一对应。
+
+首先，我们先连上`gRPC`服务（已经将上传下载和删除入口注释）：
+
+```c++
+arrow::Status connect()
+{
+    arrow::flight::Location location;
+    ARROW_ASSIGN_OR_RAISE(location,
+                          arrow::flight::Location::ForGrpcTcp("localhost", SERVER_PORT));
+
+    std::unique_ptr<arrow::flight::FlightClient> client;
+    ARROW_ASSIGN_OR_RAISE(client, arrow::flight::FlightClient::Connect(location));
+    cout << "已连接上 " << location.ToString() << std::endl;
+
+    // ARROW_RETURN_NOT_OK(uploadData(client));
+    // ARROW_RETURN_NOT_OK(getData(client));
+    // ARROW_RETURN_NOT_OK(delData(client));
+
+    client->Close();
+    return arrow::Status::OK();
+}
+```
+
+然后我们实现一下上传功能。
+
+```c++
+arrow::Status uploadData(std::unique_ptr<arrow::flight::FlightClient> &client);
+```
+
+首先我们打开要上传的数据文件，并构造一个reader用于读取数据
+
+```c++
+    // 打开数据文件
+    auto fs = std::make_shared<arrow::fs::LocalFileSystem>();
+    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::io::RandomAccessFile> input, fs->OpenInputFile(DATA_FILE_1));
+
+    // 构造reader用于读取
+    std::unique_ptr<parquet::arrow::FileReader> reader;
+    ARROW_RETURN_NOT_OK(parquet::arrow::OpenFile(std::move(input), arrow::default_memory_pool(), &reader));
+```
+
+然后我们为数据文件增加描述（也可以理解成请求头？）设置了PATH为文件名，然后获取了schema。
+
+```c++
+    // 设置请求头（设置文件路径和元数据）
+    auto descriptor = arrow::flight::FlightDescriptor::Path({DATA_FILE_1});
+    std::shared_ptr<arrow::Schema> schema;
+    ARROW_RETURN_NOT_OK(reader->GetSchema(&schema));
+```
+
+启动了RPC上传请求，获得了`DoPutResult`，包含了reader和writer，用于数据的写入和读取反馈数据。
+
+```c++
+    // 启动RPC请求，获取writer和metadata_reader
+    std::unique_ptr<arrow::flight::FlightStreamWriter> writer;
+    std::unique_ptr<arrow::flight::FlightMetadataReader> metadata_reader;
+    ARROW_ASSIGN_OR_RAISE(auto put_stream, client->DoPut(descriptor, schema));
+    writer = std::move(put_stream.writer);
+    metadata_reader = std::move(put_stream.reader);
+```
+
+然后就可以上传数据了，这里使用的是一次性全部上传，理论上可以分批循环上传，关于其是否可以多线程多进程加速暂时不知道（TODO 探索一下并行上传）
+
+```c++
+    // 上传数据
+    std::shared_ptr<arrow::RecordBatchReader> batch_reader; // 创建batch读取器，一次batch包含了所有rowgroups
+    std::vector<int> row_groups(reader->num_row_groups());  // 保持原有的rowgroup
+    std::iota(row_groups.begin(), row_groups.end(), 0);     // 获取所有rowgroups
+    cout << "row groups: 0-" << row_groups.size() - 1 << endl;
+
+    ARROW_RETURN_NOT_OK(reader->GetRecordBatchReader(row_groups, &batch_reader));
+    int64_t batches = 0;
+    while (true)
+    {
+        ARROW_ASSIGN_OR_RAISE(auto batch, batch_reader->Next()); // 每次读取一波数据
+        if (!batch)
+            break;
+        ARROW_RETURN_NOT_OK(writer->WriteRecordBatch(*batch)); // writer将数据写入
+        batches++;
+    }
+
+    ARROW_RETURN_NOT_OK(writer->Close());
+    cout << "写了 " << batches << " batches" << std::endl;
+```
+
+完成上传功能后，可以写下载功能，下载功能主要有下面的流程构成：
+
+1. 判断是否有符合条件的flight(数据文件)，有的话输出一下结构。
+2. 根据符合条件的flight获取ticket，然后读取数据。
+3. 再输出一下获取的数据内容。
+
+> 为了方便理解，官方把请求和数据比做成一架架飞机(flight)，如果需要获取指定的flight，就需要持有对应的机票(ticket)，上面第一布的目的就是获取这个ticket。
+
+```c++
+arrow::Status getData(std::unique_ptr<arrow::flight::FlightClient> &client)
+{
+    // 在完成写入之后，通过GetFlightInfo来获取指定descriptor文件的表结构
+
+    auto descriptor = arrow::flight::FlightDescriptor::Path({DATA_FILE_1});
+
+    std::unique_ptr<arrow::flight::FlightInfo> flight_info;
+    ARROW_ASSIGN_OR_RAISE(flight_info, client->GetFlightInfo(descriptor));
+    cout << flight_info->descriptor().ToString() << std::endl;
+    cout << "=== Schema ===" << std::endl;
+    std::shared_ptr<arrow::Schema> info_schema;
+    arrow::ipc::DictionaryMemo dictionary_memo; // 声明从IPC到字典化的内存结构
+    ARROW_ASSIGN_OR_RAISE(info_schema, flight_info->GetSchema(&dictionary_memo));
+    cout << info_schema->ToString() << std::endl;
+    cout << "==============" << std::endl;
+
+    // 然后在读取数据
+    std::unique_ptr<arrow::flight::FlightStreamReader> stream;
+    // 有意思的是，他把flight的从目的地获取数据的过程看作坐飞机，手里需要拿个ticket，保存了目的地
+
+    for (auto &points : flight_info->endpoints())
+    {
+        cout << "-----> end point:" << endl;
+        cout << "ticket:" << points.ticket.ticket << endl;
+        for (auto &loc : points.locations)
+        {
+            cout << "loc:" << loc.ToString() << endl;
+        }
+    }
+
+    ARROW_ASSIGN_OR_RAISE(stream, client->DoGet(flight_info->endpoints()[0].ticket)); // 要第一个符合descriptor的文件
+    std::shared_ptr<arrow::Table> table;
+    ARROW_ASSIGN_OR_RAISE(table, stream->ToTable());
+    arrow::PrettyPrintOptions print_options(/*indent=*/0, /*window=*/2);
+    ARROW_RETURN_NOT_OK(arrow::PrettyPrint(*table, print_options, &cout));
+
+    return arrow::Status::OK();
+}
+```
+
+完成数据下载后，我们接下来实现一下自定义的action，还记得服务端我们实现了一个`drop_dataset`的action么？我们就过来请求它。
+
+在执行action之前，我们可以看看服务支持什么action。
+
+```c++
+    // flight可以调用自定义的actions，可以先获取支持的Actions
+    auto actions = client->ListActions();
+    cout << "=== Actions ===" << std::endl;
+    for (auto &action : actions.ValueUnsafe())
+    {
+        cout << "action[" << action.type << "]: " << action.description << endl;
+    }
+```
+
+然后，我们就可以触发action来删除了
+
+```c++
+    // 之后我们调用支持的drop_dataset来删除DATA_FILE_1
+    arrow::flight::Action action{"drop_dataset", arrow::Buffer::FromString(DATA_FILE_1)};
+    std::unique_ptr<arrow::flight::ResultStream> results;
+    ARROW_ASSIGN_OR_RAISE(results, client->DoAction(action));
+    cout << "Deleted dataset" << DATA_FILE_1 << std::endl;
+```
+
+删除完成后验证一下，输出一下所有符合flight的shema，因为没有数据，所以直接退出了
+
+```c++
+    std::unique_ptr<arrow::flight::FlightListing> listing;
+    ARROW_ASSIGN_OR_RAISE(listing, client->ListFlights()); // 获取flight列表
+    while (true)
+    {
+        std::unique_ptr<arrow::flight::FlightInfo> flight_info;
+        ARROW_ASSIGN_OR_RAISE(flight_info, listing->Next()); // 遍历一遍flight列表
+        if (!flight_info)
+            break;
+        cout << flight_info->descriptor().ToString() << std::endl;
+        cout << "=== Schema ===" << std::endl;
+        std::shared_ptr<arrow::Schema> info_schema;
+        arrow::ipc::DictionaryMemo dictionary_memo;
+        ARROW_ASSIGN_OR_RAISE(info_schema, flight_info->GetSchema(&dictionary_memo));
+        cout << info_schema->ToString() << std::endl;
+        cout << "==============" << std::endl;
+    }
+    cout << "End of listing" << std::endl;
+```
+
+在此，我们只需要将`connect`函数中的三个注释揭开就可以使用了。
+
+```c++
+    ARROW_RETURN_NOT_OK(uploadData(client));
+    ARROW_RETURN_NOT_OK(getData(client));
+    ARROW_RETURN_NOT_OK(delData(client));
+```
+
+### Flight效率探索
+
+> 代码在 [此处跳转](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/tree/master/cpp/code_book/flight_speed_test)
+
+首先简述一下我这里需要使用的效率场景，以便大家参考：
+
+类比成交表结构，设计出以下schema：
+
+```c++
+    std::shared_ptr<arrow::Schema> schema = arrow::schema({arrow::field("sno", arrow::utf8()),
+                                                           arrow::field("trdno", arrow::utf8()),
+                                                           arrow::field("trddate", arrow::date32()),
+                                                           arrow::field("loref", arrow::utf8()),
+                                                           arrow::field("bsf", arrow::boolean()),
+                                                           arrow::field("oso", arrow::utf8()),
+                                                           arrow::field("comid", arrow::utf8()),
+                                                           arrow::field("trderid", arrow::utf8()),
+                                                           arrow::field("fid", arrow::utf8()),
+                                                           arrow::field("cuid", arrow::utf8()),
+                                                           arrow::field("olf", arrow::boolean()),
+                                                           arrow::field("pri", arrow::float64()),
+                                                           arrow::field("qty", arrow::int64()),
+                                                           arrow::field("osn", arrow::utf8()),
+                                                           arrow::field("op", arrow::float64()),
+                                                           arrow::field("oppfi", arrow::utf8()),
+                                                           arrow::field("oppcuid", arrow::utf8()),
+                                                           arrow::field("opptrdrid", arrow::utf8()),
+                                                           arrow::field("tw", arrow::utf8()),
+                                                           arrow::field("hf", arrow::utf8()),
+                                                           arrow::field("tf", arrow::utf8()),
+                                                           arrow::field("fof", arrow::utf8()),
+                                                           arrow::field("cmty", arrow::utf8()),
+                                                           arrow::field("orty", arrow::utf8()),
+                                                           arrow::field("otd", arrow::date32()),
+                                                           arrow::field("tv", arrow::float64()),
+                                                           arrow::field("tc", arrow::float64()),
+                                                           arrow::field("lp", arrow::float64()),
+                                                           arrow::field("prem", arrow::float64()),
+                                                           arrow::field("lcp", arrow::float64())});
+                                                        
+```
+
+测试环境：
+
+- OS：Ubuntu 20.04 LTS
+- CPU：Intel i5-1135G7 2.4Ghz
+- RAM：15.3GB
+- ROM：KBG40ZNV512G
+
+统计信息：
+
+数量：1000万
+生成文件：4.3GB(4,321,274,275 字节) (未启用压缩)
+数据生成耗时：17891.114690 ms
+写文件耗时：17637.604046 ms
+平均写速：233.654 MB/s
+
+> 写单一文件存在一个致命问题：在通过grpc传输文件时，提示错误
+>
+> ```text
+> Cannot send record batches exceeding 2GiB yet. gRPC client debug context: {"created":"@1660116194.049465350","description":"Error received from peer ipv6:[::1]:33000","file":"/build/apache-arrow-9.0.0/cpp_build/grpc_ep-prefix/src/grpc_ep/src/core/lib/surface/call.cc","file_line":952,"grpc_message":"Cannot send record batches exceeding 2GiB yet","grpc_status":3}. Client context: OK
+> ```
+>
+> 这就意味着如果要传输大文件，可能必须要引入类似hdfs的机制对文件分区。或者找寻什么办法，将一个batch拆分成多个小batch来传输。不幸的是，2GB的限制好像并不能通过设置调整。
+
+不幸的消息：并没有找到合适的能拆分batch的办法。这意味着没有办法直接在ArrowFlight上使用超过2GB的数据。所以我们或许只能抛弃Flight了，而是直接使用gRPC endpoints了。[参考文档](https://arrow.apache.org/cookbook/cpp/flight.html#flight-service-with-other-grpc-endpoints)
+
