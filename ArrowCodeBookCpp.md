@@ -1281,4 +1281,6 @@ arrow::Status getData(std::unique_ptr<arrow::flight::FlightClient> &client)
 >
 > 这就意味着如果要传输大文件，可能必须要引入类似hdfs的机制对文件分区。或者找寻什么办法，将一个batch拆分成多个小batch来传输。不幸的是，2GB的限制好像并不能通过设置调整。
 
-不幸的消息：并没有找到合适的能拆分batch的办法。这意味着没有办法直接在ArrowFlight上使用超过2GB的数据。所以我们或许只能抛弃Flight了，而是直接使用gRPC endpoints了。[参考文档](https://arrow.apache.org/cookbook/cpp/flight.html#flight-service-with-other-grpc-endpoints)
+不幸的消息：并没有找到合适的能拆分batch的办法。这意味着没有办法直接在ArrowFlight上使用超过2GB的数据。并且我没有找到什么合适的办法获取Table或RecordBatch的字节（因为数据可能不连续，所以要么手动解析拷贝到一整块连续内存中，要么实现一个reader，在链表跳转读取。），再加上GRPC对大数据的传输效率并不高，所以我们可能不得不放弃这种办法，转而注意数据的拆分传输。
+
+那这样就意味着我们接下来需要探索Arrow数据的处理。
