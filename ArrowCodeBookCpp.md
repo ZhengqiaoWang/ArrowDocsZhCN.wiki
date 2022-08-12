@@ -729,13 +729,9 @@ void read_single_column_chunk()
 }
 ```
 
-### 读取分区后的数据集
-
-> TODO: 本节可能需要Hadoop才能生成示例中的文件，故暂不复现。
-
 ### 读写CSV文件
 
-TODO 非短期内重点，优先级2
+TODO 找到源码，见compute_and_write_csv_example.cc
 
 ### 读写JSON文件
 
@@ -1283,4 +1279,293 @@ arrow::Status getData(std::unique_ptr<arrow::flight::FlightClient> &client)
 
 不幸的消息：并没有找到合适的能拆分batch的办法。这意味着没有办法直接在ArrowFlight上使用超过2GB的数据。并且我没有找到什么合适的办法获取Table或RecordBatch的字节（因为数据可能不连续，所以要么手动解析拷贝到一整块连续内存中，要么实现一个reader，在链表跳转读取。），再加上GRPC对大数据的传输效率并不高，所以我们可能不得不放弃这种办法，转而注意数据的拆分传输。
 
+不过我还是找到了一个[官方示例](https://arrow.apache.org/docs/cpp/examples/row_columnar_conversion.html)，这个示例让我们实现了`Table`和一个`struct data_row`的互相转换，这与Table中的Array结构是不同的，前者是实值，而后者全部是指针，或许可以通过这种方式将数据塞到grpc，然后再组装成一个Table，不过可能会比较复杂，且可行性未知，关键是效率并不清楚是否能做到足够好。因此暂且搁置，等未来真的需要的时候再考虑。 TODO。
+
 那这样就意味着我们接下来需要探索Arrow数据的处理。
+
+## Arrow数据操作
+
+前面只是介绍了数据从哪儿来的和怎么传输的，接下来会介绍如何使用这部分数据，这也是Arrow最主要的立足之本。
+
+在使用之前，先说明一下Arrow Datasets库提供了处理表结构的数据和那些大于内存的多文件数据集的功能，包括了
+
+- 统一的接口
+- 数据发现能力
+- 通过过滤、映射等方式提高读取效率
+
+先来一个简单的例子，我们构建一个小型的数据集，之后的操作都使用了这个数据集。
+
+```c++
+arrow::Result<std::shared_ptr<arrow::Table>> CreateTable() {
+  auto schema =
+      arrow::schema({arrow::field("a", arrow::int64()), arrow::field("b", arrow::int64()),
+                     arrow::field("c", arrow::int64())});
+  std::shared_ptr<arrow::Array> array_a;
+  std::shared_ptr<arrow::Array> array_b;
+  std::shared_ptr<arrow::Array> array_c;
+  arrow::NumericBuilder<arrow::Int64Type> builder;
+  ARROW_RETURN_NOT_OK(builder.AppendValues({0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
+  ARROW_RETURN_NOT_OK(builder.Finish(&array_a));
+  builder.Reset();
+  ARROW_RETURN_NOT_OK(builder.AppendValues({9, 8, 7, 6, 5, 4, 3, 2, 1, 0}));
+  ARROW_RETURN_NOT_OK(builder.Finish(&array_b));
+  builder.Reset();
+  ARROW_RETURN_NOT_OK(builder.AppendValues({1, 2, 1, 2, 1, 2, 1, 2, 1, 2}));
+  ARROW_RETURN_NOT_OK(builder.Finish(&array_c));
+  return arrow::Table::Make(schema, {array_a, array_b, array_c});
+}
+```
+
+### 数据文件发现能力
+
+这一节，我们会基于一两个例子来介绍一下arrow的数据文件发现能力，这得益于arrow针对多种数据实现了统一的接口。因此，我们可以使用arrow实现读取不同类型的数据集和不同分区的数据集。
+
+#### 多Parquet数据文件读写
+
+这个例子将数据集五五开拆分成两个`parquet`文件（并非分区），然后读取两个文件所在的数据目录。
+
+##### 将数据写入多个Parque文件
+
+> 代码在 [此处跳转](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/blob/master/cpp/code_book/arrow_operators/make_parquet.cpp)
+
+```c++
+/**
+ * @brief 生成一个由两个数据文件组成的数据集
+ *
+ * @param filesystem fs
+ * @param root_path 根目录
+ * @return arrow::Result<std::string> 数据集地址
+ */
+arrow::Result<std::string> CreateExampleParquetDataset(
+    const std::shared_ptr<arrow::fs::FileSystem> &filesystem, const std::string &root_path)
+{
+    auto base_path = root_path + "/" + DATASET_NAME + "_output/parquet_dataset";
+    ARROW_RETURN_NOT_OK(filesystem->CreateDir(base_path));         // 创建一个数据文件夹
+    ARROW_RETURN_NOT_OK(filesystem->DeleteDirContents(base_path)); // 删除文件夹内历史数据
+    ARROW_ASSIGN_OR_RAISE(auto table, CreateTable());              // 创建表
+
+    // 写入两个文件里，每个文件五行
+    ARROW_ASSIGN_OR_RAISE(auto output,
+                          filesystem->OpenOutputStream(base_path + "/data1.parquet"));
+    ARROW_RETURN_NOT_OK(parquet::arrow::WriteTable(
+        *table->Slice(0, 5), arrow::default_memory_pool(), output, /*chunk_size=*/2048));
+    ARROW_ASSIGN_OR_RAISE(output,
+                          filesystem->OpenOutputStream(base_path + "/data2.parquet"));
+    ARROW_RETURN_NOT_OK(parquet::arrow::WriteTable(
+        *table->Slice(5), arrow::default_memory_pool(), output, /*chunk_size=*/2048));
+    return base_path;
+}
+```
+
+执行后，会生成一个`slice_output/parquet_dataset`目录，目录里有两个`parquet`文件。
+
+##### 发现并读取多个parquet文件
+
+> 代码在 [此处跳转](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/blob/master/cpp/code_book/arrow_operators/scan_whole_datasets.cpp)
+
+`arrow::dataset::dataset`对象可以通过各种 arrow::dataset::datasetFactory对象来创建。在这里，我们将使用 arrow::dataset::FileSystemDatasetFactory，它可以在给定的基础目录路径下读取一个数据集。
+
+为了方便同步，我们在`common.h`里定义了一些全局变量，并且赋予了一些默认值，对代码可读性可能会产生一定干扰，所以阅读时请务必明确该变量是只使用默认值还是当作变量使用。
+
+我们实现一个扫描函数，该函数可以在指定目录下扫描符合`format`条件的数据文件`fragment`。并将每个`fragment`输出并合并读取。
+
+```c++
+/**
+ * @brief 扫描整个指定目录，获取数据类型、路径和数据表对象
+ *
+ * @param filesystem
+ * @param format 需要扫描的文件格式
+ * @param base_dir
+ * @return arrow::Result<std::shared_ptr<arrow::Table>>
+ */
+arrow::Result<std::shared_ptr<arrow::Table>> ScanWholeDataset(
+    const std::shared_ptr<arrow::fs::FileSystem> &filesystem,
+    const std::shared_ptr<arrow::dataset::FileFormat> &format, const std::string &base_dir)
+{
+    // 通过扫描路径获取dataset
+    // 我们也要传递要使用的文件系统和要用于读取的文件格式。这让我们可以选择（例如）读取本地文件或Amazon S3中的文件，或在Parquet和CSV之间进行选择。
+    arrow::fs::FileSelector selector;
+    selector.base_dir = base_dir;
+    ARROW_ASSIGN_OR_RAISE(auto factory, arrow::dataset::FileSystemDatasetFactory::Make(filesystem, selector, format, arrow::dataset::FileSystemFactoryOptions()));
+    ARROW_ASSIGN_OR_RAISE(auto dataset, factory->Finish());
+
+    // 输出fragments，一个fragments可以代表一个数据集块？
+    ARROW_ASSIGN_OR_RAISE(auto fragments, dataset->GetFragments())
+    for (const auto &fragment : fragments)
+    {
+        std::cout << "发现 fragment: " << (*fragment)->ToString() << std::endl;
+    }
+
+    // 读取整个路径下的数据文件，并放到一张Table里
+    ARROW_ASSIGN_OR_RAISE(auto scan_builder, dataset->NewScan());
+    ARROW_ASSIGN_OR_RAISE(auto scanner, scan_builder->Finish());
+    return scanner->ToTable();
+}
+```
+
+最终我们可以发现，一共读到了10行，说明哪怕是分割成两个文件，也完整地读了出来。
+
+```text
+Read 10 rows
+```
+
+在这里，官方提示，这种方式会占用大量的内存，数量取决于数据集大小。
+
+有意思的是，我们可以关注一下table的`ToString`结果：
+
+```text
+a: int64
+b: int64
+c: int64
+----
+a:
+  [
+    [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    [
+      5,
+      6,
+      7,
+      8,
+      9
+    ]
+  ]
+b:
+ ...(省略号)...
+c:
+ ...(省略号)...
+```
+
+我们发现，a下面的列表（暂且可以这么理解）包含了两个子列表，刚好五五开，符合生成代码中`Slice`的设定，而且在我们此前创建的数据文件中，我们发现一个完整文件的一列是类似这样的：
+
+```text
+a:
+  [
+    [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+    ]
+  ]
+```
+
+所以这可能就是拆分文件的实现原理？等我们在后面使用分区读写文件后，我们再观察一下。
+
+为了确定`format`过滤条件是否和文件名后缀有关（上面的例子我们创建的是以`.parquet`结尾的文件），我们来一个恶作剧，将生成文件的文件名后缀改成`.trick`，然后我们再看看能否得到我们想要的结果：
+
+```c++
+    ARROW_ASSIGN_OR_RAISE(auto output,
+                          filesystem->OpenOutputStream(base_path + "/data1.trick"));
+    ARROW_ASSIGN_OR_RAISE(output,
+                          filesystem->OpenOutputStream(base_path + "/data2.trick"));
+```
+
+奇妙的事情发生了，我们依旧能扫描到结果，所以我猜测与后缀名无关，可能与文件的`metadata`相关。不知道在csv或者json文件是否也能做到这一点。
+
+##### 将数据写入多个Feather文件
+
+> 代码在 [此处跳转](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/blob/master/cpp/code_book/arrow_operators/make_feather.cpp)
+
+Feather文件我并不怎么了解，根据官方代码说明，感觉可能是和IPC有关的一种协议结构。这里再次展示统一的接口有多爽，在统一的Factory下，可以选择不同的生成方式，这次使用的是`IpcFileFormat`。
+
+我们只需要在生成`parquet`的源码基础上修改几个配置即可：（IPC的schema需要手动说明）
+
+```c++
+format = std::make_shared<arrow::dataset::IpcFileFormat>();
+```
+
+```c++
+    ARROW_ASSIGN_OR_RAISE(auto output,
+                          filesystem->OpenOutputStream(base_path + "/data1.feather"));
+    ARROW_ASSIGN_OR_RAISE(auto writer,
+                          arrow::ipc::MakeFileWriter(output.get(), table->schema()));
+    ARROW_RETURN_NOT_OK(writer->WriteTable(*table->Slice(0, 5)));
+    ARROW_RETURN_NOT_OK(writer->Close());
+    ARROW_ASSIGN_OR_RAISE(output,
+                          filesystem->OpenOutputStream(base_path + "/data2.feather"));
+    ARROW_ASSIGN_OR_RAISE(writer,
+                          arrow::ipc::MakeFileWriter(output.get(), table->schema()));
+    ARROW_RETURN_NOT_OK(writer->WriteTable(*table->Slice(5)));
+    ARROW_RETURN_NOT_OK(writer->Close());
+```
+
+##### 发现并读取多个Feather文件
+
+这个就更简单了，只需要将`ScanWholeDataset`的参数改一下就好（源码见[发现并读取多个parquet文件](#发现并读取多个parquet文件)，按照注释改一下就好）
+
+```c++
+    // format = std::make_shared<arrow::dataset::ParquetFileFormat>(); // Parquet
+    format = std::make_shared<arrow::dataset::IpcFileFormat>(); // IPC
+
+    // std::string base_path{root_path + "/" + DATASET_NAME + "_output/parquet_dataset"}; // Parquet
+    std::string base_path{root_path + "/" + DATASET_NAME + "_output/feather_dataset"}; // IPC
+```
+
+##### 对指定列设定读取方式
+
+在scan前，可以对scan的方式进行设置，但这部分我没成功，也没找到有相关的示例。
+
+```c++
+    // 可以设置读取方式？ TODO 没明白为啥没作用
+    // auto options = std::make_shared<arrow::dataset::ParquetFragmentScanOptions>();
+    // options->arrow_reader_properties->set_read_dictionary(0, true); // 第一行是dict
+    // ARROW_RETURN_NOT_OK(scan_builder->FragmentScanOptions(options));
+```
+
+#### 过滤数据
+
+> 代码在 [此处跳转](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/blob/master/cpp/code_book/arrow_operators/filter_select_dataset.cpp)
+
+目前我们都只是读所有的数据，在前面也有只读一列或者读一定数量的`recordgroup`，下面会说明使用`Scanner`来控制读哪些数据。
+
+在这个例子里，我们会用`arrow::dataset::ScannerBuilder::Project()`来控制读哪一列。
+
+```c++
+/**
+ * @brief 过滤的方式读取数据
+ *
+ * @param filesystem
+ * @param format
+ * @param base_dir
+ * @return arrow::Result<std::shared_ptr<arrow::Table>>
+ */
+arrow::Result<std::shared_ptr<arrow::Table>> FilterAndSelectDataset(
+    const std::shared_ptr<arrow::fs::FileSystem> &filesystem,
+    const std::shared_ptr<arrow::dataset::FileFormat> &format, const std::string &base_dir)
+{
+    // 扫描获取文件
+    arrow::fs::FileSelector selector;
+    selector.base_dir = base_dir;
+    ARROW_ASSIGN_OR_RAISE(
+        auto factory, arrow::dataset::FileSystemDatasetFactory::Make(filesystem, selector, format,
+                                                                     arrow::dataset::FileSystemFactoryOptions()));
+    ARROW_ASSIGN_OR_RAISE(auto dataset, factory->Finish());
+
+    // 只读特定的列 b ，并限制行条件为小于4
+    ARROW_ASSIGN_OR_RAISE(auto scan_builder, dataset->NewScan());
+    ARROW_RETURN_NOT_OK(scan_builder->Project({"b"}));                                                                           // 设置只读b列
+    ARROW_RETURN_NOT_OK(scan_builder->Filter(arrow::compute::less(arrow::compute::field_ref("b"), arrow::compute::literal(4)))); // 条件设置为b<4
+    ARROW_ASSIGN_OR_RAISE(auto scanner, scan_builder->Finish());
+    return scanner->ToTable();
+}
+```
+
+注释能看的很清楚了，不过我想再试试，如果Project不为b会发生什么：
+
+```c++
+ARROW_RETURN_NOT_OK(scan_builder->Project({"c"})); // 读个c列
+```
+
+实际上也能正常使用，并且得到了c的输出，数量也一致，大概率是条件也是生效的。
