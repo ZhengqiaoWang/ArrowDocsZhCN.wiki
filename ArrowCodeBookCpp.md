@@ -1569,3 +1569,358 @@ ARROW_RETURN_NOT_OK(scan_builder->Project({"c"})); // 读个c列
 ```
 
 实际上也能正常使用，并且得到了c的输出，数量也一致，大概率是条件也是生效的。
+
+#### 列表映射
+
+> 代码在 [此处跳转](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/blob/master/cpp/code_book/arrow_operators/project_dataset.cpp)
+
+`arrow::dataset::ScannerBuilder::Project()`除了能够选择列获取数据，也可以实现比较复杂的映射功能，例如重命名列名、列类型转换、基于表达式构建新列等等。
+
+在这个例子里，我们会用一系列表达式去构建列表名和值，包括：
+
+- 对a列重命名为`a_renamed`
+- 对b列修改为`float32`类型，并重命名为`b_as_float32`
+- 对c列修改为`boolean`类型，并重命名为`c_1`
+
+```c++
+    // ProjectDataset函数
+    ARROW_RETURN_NOT_OK(scan_builder->Project({
+                                                  // 直接取列a
+                                                  arrow::compute::field_ref("a"),
+                                                  // 列b转换为float32
+                                                  arrow::compute::call("cast", {arrow::compute::field_ref("b")},
+                                                                       arrow::compute::CastOptions::Safe(arrow::float32())),
+                                                  // 把c按照c==1设为布尔值
+                                                  arrow::compute::equal(arrow::compute::field_ref("c"), arrow::compute::literal(1)),
+                                              },
+                                              // 列名
+                                              {"a_renamed", "b_as_float32", "c_1"}));
+```
+
+output:
+
+```text
+Read 10 rows
+a_renamed: int64
+b_as_float32: float
+c_1: bool
+----
+a_renamed:
+  [
+    [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    [
+      5,
+      6,
+      7,
+      8,
+      9
+    ]
+  ]
+b_as_float32:
+  [
+    [
+      9,
+      8,
+      7,
+      6,
+      5
+    ],
+    [
+      4,
+      3,
+      2,
+      1,
+      0
+    ]
+  ]
+c_1:
+  [
+    [
+      true,
+      false,
+      true,
+      false,
+      true
+    ],
+    [
+      false,
+      true,
+      false,
+      true,
+      false
+    ]
+  ]
+```
+
+在这种模式下，只有指定的列才会出现在结果表中。
+
+如果你想在现有的列之外再包含一个派生列，则可以从数据集中建立表达式：
+
+```c++
+    // SelectAndProjectDataset函数
+    std::vector<std::string> names;                // 列名
+    std::vector<arrow::compute::Expression> exprs; // 表达式
+    // 读取现在所有的列名
+    for (const auto &field : dataset->schema()->fields())
+    {
+        names.push_back(field->name());
+        exprs.push_back(arrow::compute::field_ref(field->name()));
+    }
+    // 构建一个新列，新列的值是b>1的布尔值
+    names.emplace_back("b_large");
+    exprs.push_back(arrow::compute::greater(arrow::compute::field_ref("b"), arrow::compute::literal(1)));
+```
+
+output:
+
+```text
+Read 10 rows
+a: int64
+b: int64
+c: int64
+b_large: bool
+----
+a:
+  [
+    [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    [
+      5,
+      6,
+      7,
+      8,
+      9
+    ]
+  ]
+b:
+  [
+    [
+      9,
+      8,
+      7,
+      6,
+      5
+    ],
+    [
+      4,
+      3,
+      2,
+      1,
+      0
+    ]
+  ]
+c:
+  [
+    [
+      1,
+      2,
+      1,
+      2,
+      1
+    ],
+    [
+      2,
+      1,
+      2,
+      1,
+      2
+    ]
+  ]
+b_large:
+  [
+    [
+      true,
+      true,
+      true,
+      true,
+      true
+    ],
+    [
+      true,
+      true,
+      true,
+      false,
+      false
+    ]
+  ]
+```
+
+值的注意的是，当过滤器和投影结合使用的时候，Arrow会确定所有需要读取的列。假如有一个列没有被选入结果表中，但它出现在了过滤条件中，Arrow仍会读取该列以用于过滤数据。
+
+#### 读写分区数据集
+
+目前为止，我们一直在处理由扁平目录和文件所组成的数据集。但通常情况下，一个数据集会有一个或多个经常被过滤的列。通过将文件组成一个嵌套的目录结构，我们可以定义一个分区的数据集，其中子目录的名称包含了关于数据的哪个子集存储在该目录中的信息，而不是必须读取然后过滤数据。然后，我们可以通过使用这种信息来避免加载不符合过滤器的文件，从而更有效地过滤数据。
+
+##### 生成分区数据集
+
+> 代码在 [此处跳转](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/blob/master/cpp/code_book/arrow_operators/make_partition_parquet.cpp)
+
+一个例子，下面展示了一个由年月拆分的数据集结构：
+
+```text
+dataset_name/
+  year=2007/
+    month=01/
+       data0.parquet
+       data1.parquet
+       ...
+    month=02/
+       data0.parquet
+       data1.parquet
+       ...
+    month=03/
+    ...
+  year=2008/
+    month=01/
+    ...
+  ...
+```
+
+上述分区策略使用了`Apache Hive`使用的`key=value`字典存储列名。在这种规则下，位于`dataset_name/year=2007/month=01/data0.parquet`只保存了2007年1月的数据。
+
+首先我们先构建一套小一点的便于理解的数据：
+
+它比咱们之前的数据多了一列`part`字段。
+
+```c++
+arrow::Result<std::shared_ptr<arrow::Table>> CreateTableWithPart()
+{
+    auto schema = arrow::schema(
+        {arrow::field("a", arrow::int64()),
+         arrow::field("b", arrow::int64()),
+         arrow::field("c", arrow::int64()),
+         arrow::field("part", arrow::utf8())});
+    std::vector<std::shared_ptr<arrow::Array>> arrays(4);
+    arrow::NumericBuilder<arrow::Int64Type> builder;
+
+    ARROW_RETURN_NOT_OK(builder.AppendValues({0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
+    ARROW_RETURN_NOT_OK(builder.Finish(&arrays[0]));
+    builder.Reset();
+
+    ARROW_RETURN_NOT_OK(builder.AppendValues({9, 8, 7, 6, 5, 4, 3, 2, 1, 0}));
+    ARROW_RETURN_NOT_OK(builder.Finish(&arrays[1]));
+    builder.Reset();
+
+    ARROW_RETURN_NOT_OK(builder.AppendValues({1, 2, 1, 2, 1, 2, 1, 2, 1, 2}));
+    ARROW_RETURN_NOT_OK(builder.Finish(&arrays[2]));
+
+    arrow::StringBuilder string_builder;
+    ARROW_RETURN_NOT_OK(
+        string_builder.AppendValues({"a", "a", "a", "a", "a", "b", "b", "b", "b", "b"}));
+    ARROW_RETURN_NOT_OK(string_builder.Finish(&arrays[3]));
+
+    return arrow::Table::Make(schema, arrays);
+}
+```
+
+然后我们使用dataset来写文件（而不是直接写入）：
+
+```c++
+    ARROW_ASSIGN_OR_RAISE(auto table, CreateTableWithPart());      // 创建表(多了一个part字段)
+
+    // 通过dataset来写文件
+    auto dataset = std::make_shared<arrow::dataset::InMemoryDataset>(table);
+    ARROW_ASSIGN_OR_RAISE(auto scanner_builder, dataset->NewScan());
+    ARROW_ASSIGN_OR_RAISE(auto scanner, scanner_builder->Finish());
+```
+
+然后我们配置一下分区策略，我们设置以part字段实现`key=value`的目录结构。目录内文件以`part{i}.parquet`为命名规则生成数据文件。
+
+```c++
+    // partition schema说明了要按照哪个列分区，这里取part列
+    auto partition_schema = arrow::schema({arrow::field("part", arrow::utf8())});
+    // 我们使用Hive-style分区方式，这种方式会创建key=value形式的目录结构
+    auto partitioning = std::make_shared<arrow::dataset::HivePartitioning>(partition_schema);
+    // 写parquet文件
+    auto format = std::make_shared<arrow::dataset::ParquetFileFormat>();
+    arrow::dataset::FileSystemDatasetWriteOptions write_options;
+    write_options.file_write_options = format->DefaultWriteOptions();
+    write_options.filesystem = filesystem;
+    write_options.base_dir = base_path;
+    write_options.partitioning = partitioning;
+    write_options.basename_template = "part{i}.parquet"; // 文件名为part{i}.parquet
+```
+
+调用`FileSystemDataset::Write`并传入策略和数据扫描器
+
+```c++
+    ARROW_RETURN_NOT_OK(arrow::dataset::FileSystemDataset::Write(write_options, scanner));
+```
+
+运行后，我们可以得到想要的数据集：
+
+```text
+.
+└── parquet_dataset
+    ├── part=a
+    │   └── part0.parquet
+    └── part=b
+        └── part0.parquet
+```
+
+##### 读取分区数据集
+
+> 代码在 [此处跳转](https://github.com/ZhengqiaoWang/ArrowDocsZhCN/blob/master/cpp/code_book/arrow_operators/scan_partition_datasets.cpp)
+
+扫描分区数据集与上面扫描多文件数据集有相似之处，在工厂类和配置上使用略有不同。
+
+与此同时，我们在获取数据时，只获取`part=b`的数据，这样就意味着不会读取另一个`part=a`目录下的文件。
+
+```c++
+/**
+ * @brief 获取分区数据集
+ *
+ * @param filesystem
+ * @param format
+ * @param base_dir
+ * @return arrow::Result<std::shared_ptr<arrow::Table>>
+ */
+arrow::Result<std::shared_ptr<arrow::Table>> ScanPartitionedDataset(
+    const std::shared_ptr<arrow::fs::FileSystem> &filesystem,
+    const std::shared_ptr<arrow::dataset::FileFormat> &format, const std::string &base_dir)
+{
+    arrow::fs::FileSelector selector;
+    selector.base_dir = base_dir;
+    selector.recursive = true; // 确保扫描子目录
+    arrow::dataset::FileSystemFactoryOptions options;
+    // 使用Hive-style分区方式。我们让Arrow Dataset推断出分区方式
+    options.partitioning = arrow::dataset::HivePartitioning::MakeFactory();
+    ARROW_ASSIGN_OR_RAISE(auto factory, arrow::dataset::FileSystemDatasetFactory::Make(
+                                            filesystem, selector, format, options));
+    ARROW_ASSIGN_OR_RAISE(auto dataset, factory->Finish());
+
+    // 输出fragments
+    ARROW_ASSIGN_OR_RAISE(auto fragments, dataset->GetFragments());
+    for (const auto &fragment : fragments)
+    {
+        std::cout << "Found fragment: " << (*fragment)->ToString() << std::endl;
+        std::cout << "Partition expression: "
+                  << (*fragment)->partition_expression().ToString() << std::endl;
+    }
+    ARROW_ASSIGN_OR_RAISE(auto scan_builder, dataset->NewScan());
+
+    // 我们使用filter过滤一些条件，下面的条件是取part=b的数据，这也就意味着，不会读取part!=b的文件。
+    ARROW_RETURN_NOT_OK(scan_builder->Filter(arrow::compute::equal(arrow::compute::field_ref("part"), arrow::compute::literal("b"))));
+
+    ARROW_ASSIGN_OR_RAISE(auto scanner, scan_builder->Finish());
+    return scanner->ToTable();
+}
+```
+
+### 计算函数
+
+> 原文在 [此处跳转](https://arrow.apache.org/docs/cpp/compute.html)
+
+计算是`Arrow`的一项关键能力，利用其计算能力能有效地处理各类数据。
+
